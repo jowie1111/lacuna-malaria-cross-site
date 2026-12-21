@@ -1,0 +1,8 @@
+.Rhistory
+.RData
+.Rproj.user/
+.ipynb_checkpoints/
+__pycache__/
+*.pt
+*.zip
+runs/

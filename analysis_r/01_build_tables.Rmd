@@ -1,0 +1,268 @@
+---
+title: "Step 1: Build the image and box tables"
+subtitle: "Lacuna Malaria, Ghana vs Uganda thin smears"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+This file turns the raw download into three tidy tables that every later step uses:
+
+- `derived/images.csv`: one row per image (site, size, phone, capture time, rotation)
+- `derived/boxes.csv`: one row per annotated box (site, image, class, position, size in pixels)
+- `derived/class_map.csv`: what each class number means at each site
+
+No statistics yet. The point here is to read everything correctly and check the tables can be trusted.
+
+Run it one chunk at a time (Ctrl + Shift + Enter, or the green ▶), and paste each output into the chat so we can go through it together before moving on.
+
+**The `build-images` chunk takes about 15 minutes the first time**, because reading the phone and rotation details means opening all 2,014 photos. You'll see progress messages every 100 images. The result is saved to `derived/images.csv`, so after that the chunk takes seconds. Delete that file if you ever want to rebuild it.
+
+# 1. Packages and paths
+
+```{r packages}
+library(tidyverse)
+library(magick)
+
+data_dir <- "C:/Users/User/Downloads/dataverse_files"
+out_dir  <- "derived"   # created next to this .Rmd file
+dir.create(out_dir, showWarnings = FALSE)
+
+ghana_dir <- file.path(data_dir, "Ghana/Thin_Images_Ghana/Thin Images Ghana/Thin Images With Annotations")
+
+sites <- tribble(
+  ~site,    ~image_dir,                                     ~label_dir,
+  "Ghana",  file.path(ghana_dir, "images"),                 file.path(ghana_dir, "labels_yolo"),
+  "Uganda", file.path(data_dir, "Uganda/Thin_Uganda/images"), file.path(data_dir, "Uganda/Thin_Uganda/Labels-YOLO")
+)
+
+# stop early with a clear message if a folder is missing
+stopifnot(all(dir.exists(sites$image_dir)), all(dir.exists(sites$label_dir)))
+sites
+```
+
+# 2. Image table
+
+For each photo we record:
+
+- the stored width and height
+- the width and height after applying the phone's rotation flag (`*_shown`). Many phones save the picture sideways and add a flag that says "turn this 90°". If the two sizes differ, the image carries that flag.
+- the phone make and model, and when the photo was taken, from the photo's EXIF metadata
+
+```{r image-function}
+read_image_info <- function(path) {
+  tryCatch({
+    img   <- image_read(path)
+    info  <- image_info(img)
+    shown <- image_info(image_orient(img))   # applies the rotation flag
+    attr  <- image_attributes(img)
+    get   <- function(key) {
+      v <- attr$value[attr$property == key]
+      if (length(v) == 0) NA_character_ else str_trim(v[1])
+    }
+    tibble(width = info$width, height = info$height,
+           width_shown = shown$width, height_shown = shown$height,
+           make = get("exif:Make"), model = get("exif:Model"),
+           taken = get("exif:DateTimeOriginal"))
+  }, error = function(e) tibble(width = NA_integer_))   # unreadable file: keep a row, flag it later
+}
+```
+
+```{r build-images}
+images_file <- file.path(out_dir, "images.csv")
+
+if (file.exists(images_file)) {
+  images <- read_csv(images_file, col_types = cols(image = col_character(), taken = col_character()))
+} else {
+  files <- sites |>
+    mutate(path = map(image_dir, \(d) list.files(d, pattern = "\\.jpe?g$", ignore.case = TRUE, full.names = TRUE))) |>
+    select(site, path) |>
+    unnest(path)
+
+  rows <- vector("list", nrow(files))
+  for (i in seq_len(nrow(files))) {
+    rows[[i]] <- read_image_info(files$path[i])
+    if (i %% 25 == 0) invisible(gc())   # magick holds big images in memory; free it regularly
+    if (i %% 100 == 0) message(i, " of ", nrow(files), " images read")
+  }
+
+  images <- bind_cols(files, bind_rows(rows)) |>
+    mutate(image = tools::file_path_sans_ext(basename(path)), .after = site)
+  write_csv(images, images_file)
+}
+
+images <- images |>
+  mutate(phone      = if_else(is.na(model), "unknown (no EXIF)", paste(make, model)),
+         rotated_90 = width != width_shown,
+         taken      = as.POSIXct(taken, format = "%Y:%m:%d %H:%M:%S", tz = "UTC"))
+
+cat("Unreadable images:", sum(is.na(images$width)), "\n")
+images |> count(site, phone, width, height, rotated_90, name = "n_images")
+```
+
+# 3. Box table
+
+Each label file has one line per box: `class x_center y_center width height`. The four numbers are fractions of the image size (0 to 1), which is the YOLO format.
+
+The Ghana label files are missing the newline at the end of their last line. That's harmless here, because each file is read on its own, but gluing the files together first (as some tools do) merges lines and loses boxes. The check below stops the knit if any line doesn't have exactly 5 numbers.
+
+```{r build-boxes}
+read_yolo <- function(file) {
+  lines <- readLines(file, warn = FALSE)   # warn = FALSE: no complaint about the missing final newline
+  lines <- str_squish(lines[str_trim(lines) != ""])
+  if (length(lines) == 0) return(tibble())
+  n_fields <- str_count(lines, " ") + 1
+  if (any(n_fields != 5)) stop("Line without exactly 5 fields in ", file)
+  p <- str_split_fixed(lines, " ", 5)
+  tibble(class_id = as.integer(p[, 1]),
+         xc = as.numeric(p[, 2]), yc = as.numeric(p[, 3]),
+         w  = as.numeric(p[, 4]), h  = as.numeric(p[, 5]))
+}
+
+label_files <- sites |>
+  mutate(file = map(label_dir, \(d) list.files(d, pattern = "\\.txt$", full.names = TRUE))) |>
+  select(site, file) |>
+  unnest(file) |>
+  mutate(image = tools::file_path_sans_ext(basename(file)))
+
+boxes <- label_files |>
+  mutate(data = map(file, read_yolo)) |>
+  select(-file) |>
+  unnest(data) |>
+  group_by(site) |>
+  mutate(box_id = row_number(), .after = image) |>
+  ungroup()
+
+boxes |> count(site, name = "n_boxes")
+```
+
+Every image should have a label file and every label file an image:
+
+```{r match-files}
+tibble(
+  site = sites$site,
+  images_without_labels = map_int(site, \(s) nrow(anti_join(filter(images, site == s), filter(label_files, site == s), by = "image"))),
+  labels_without_images = map_int(site, \(s) nrow(anti_join(filter(label_files, site == s), filter(images, site == s), by = "image")))
+)
+```
+
+# 4. What the class numbers mean
+
+## Ghana
+
+The Ghana folder has a `label.txt`. Line 1 is class 0, line 2 is class 1, and so on.
+
+```{r ghana-classes}
+ghana_names <- readLines(file.path(ghana_dir, "label.txt"), warn = FALSE) |> str_trim()
+ghana_names <- ghana_names[ghana_names != ""]
+
+ghana_map <- tibble(site = "Ghana",
+                    class_id = seq_along(ghana_names) - 1L,
+                    class_name = ghana_names,
+                    source = "label.txt")
+ghana_map
+```
+
+## Uganda
+
+Uganda has no `label.txt`, but it ships a second copy of the same boxes in `Labels-CSV.csv`, with class names and pixel positions. To find which number means which name, convert each CSV box to the YOLO fractions and pair it with the nearest YOLO box in the same image. If the two copies agree, the paired boxes sit almost on top of each other (distance close to 0) and each class number lines up with one name.
+
+```{r uganda-classes}
+ug_csv <- read_csv(file.path(data_dir, "Uganda/Thin_Uganda/Labels-CSV.csv"), show_col_types = FALSE) |>
+  rename(box_w = width, box_h = height) |>
+  mutate(image = tools::file_path_sans_ext(Image_name), csv_row = row_number()) |>
+  inner_join(images |> filter(site == "Uganda") |> select(image, width, height), by = "image") |>
+  mutate(xc_csv = (xmin + box_w / 2) / width,
+         yc_csv = (ymin + box_h / 2) / height)
+
+ug_match <- boxes |>
+  filter(site == "Uganda") |>
+  select(image, box_id, class_id, xc, yc) |>
+  inner_join(ug_csv |> select(image, csv_row, Class, xc_csv, yc_csv),
+             by = "image", relationship = "many-to-many") |>
+  mutate(dist = sqrt((xc - xc_csv)^2 + (yc - yc_csv)^2)) |>
+  group_by(box_id) |>
+  slice_min(dist, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+cat("CSV rows:", nrow(ug_csv), "  YOLO boxes:", sum(boxes$site == "Uganda"), "\n")
+cat("Distance between paired boxes (fraction of image size):\n")
+print(summary(ug_match$dist))
+
+ug_match |> count(class_id, Class) |> pivot_wider(names_from = Class, values_from = n, values_fill = 0)
+```
+
+```{r uganda-map}
+uganda_map <- ug_match |>
+  count(class_id, Class) |>
+  group_by(class_id) |>
+  mutate(agreement = n / sum(n)) |>
+  slice_max(n, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  transmute(site = "Uganda", class_id, class_name = Class,
+            source = "matched to Labels-CSV.csv", agreement)
+
+class_map <- bind_rows(ghana_map, uganda_map)
+class_map
+```
+
+# 5. Rotation check: which image frame do the boxes use?
+
+Box fractions have to be multiplied by the image width and height to get pixels. For a rotated photo, should that be the stored size or the size after rotation? It depends on what the annotation tool showed the annotator, and getting it wrong squashes every box on those images.
+
+Blood cells are roughly round, so correctly measured boxes should be close to square: width divided by height near 1. Below is the median of that ratio both ways, for rotated and unrotated images separately.
+
+```{r rotation-check}
+boxes_px <- boxes |>
+  left_join(images |> select(site, image, width, height, width_shown, height_shown, rotated_90),
+            by = c("site", "image")) |>
+  mutate(aspect_stored = (w * width) / (h * height),
+         aspect_shown  = (w * width_shown) / (h * height_shown))
+
+boxes_px |>
+  group_by(site, rotated_90) |>
+  summarise(n_images = n_distinct(image),
+            n_boxes  = n(),
+            median_aspect_if_stored_frame = round(median(aspect_stored), 2),
+            median_aspect_if_shown_frame  = round(median(aspect_shown), 2),
+            .groups = "drop")
+```
+
+**Pause here and paste this table into the chat.** We'll decide together which frame is right before going on. For rotated images, whichever column comes out close to 1 is the frame the annotator was looking at.
+
+```{r pixel-sizes}
+use_frame <- "shown"   # set after we discuss the table above: "shown" or "stored"
+
+boxes_px <- boxes_px |>
+  mutate(w_px = if (use_frame == "shown") w * width_shown  else w * width,
+         h_px = if (use_frame == "shown") h * height_shown else h * height)
+```
+
+# 6. Save the tables
+
+```{r save}
+boxes_out <- boxes_px |>
+  left_join(class_map |> select(site, class_id, class_name), by = c("site", "class_id")) |>
+  select(site, image, box_id, class_id, class_name, xc, yc, w, h, w_px, h_px)
+
+write_csv(images,    file.path(out_dir, "images.csv"))
+write_csv(boxes_out, file.path(out_dir, "boxes.csv"))
+write_csv(class_map, file.path(out_dir, "class_map.csv"))
+
+boxes_out |>
+  count(site, class_id, class_name, name = "n_boxes") |>
+  group_by(site) |>
+  mutate(share = scales::percent(n_boxes / sum(n_boxes), accuracy = 0.1)) |>
+  ungroup()
+```
+
+# What's next
+
+Step 2 reads these three CSVs and starts the descriptive statistics: boxes per image, class mix and box sizes per site and per phone. It also draws boxes on sample images, so we can check the Ghana class mapping by eye (class 0 is listed as gametocyte, but has 16,499 boxes, while Uganda has 12 gametocytes in total).

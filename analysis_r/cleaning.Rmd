@@ -1,0 +1,221 @@
+---
+title: "Cleaning the Lacuna thin-smear data"
+author: "joseph maina"
+date: "2026-12-10"
+output: html_document
+---
+
+# Summary
+
+We cleaned the box labels by following the harmonization protocol from the audit. Cleaning has to come before training, because a model learns whatever the labels tell it, mistakes included.
+
+What we did, and why:
+
+1. We started from the audit's clean box table, where Uganda's boxes are rebuilt from the CSV with the duplicates removed. The Uganda YOLO files use a wrong formula, and about half of their rows are copies.
+2. We removed 10 Ghana boxes with zero size. A box with no size can't contain anything.
+3. We gave both countries one class list: parasite (all stages together), white blood cell and artefact. The two sites use different class lists, the same class number means different things at each site, and Ghana's stage names can't be trusted.
+4. We compared the artefacts of the two sites by eye. The word is the same, but the things are different: Ghana called big stain clumps and threads "artefact", while Uganda called small dots on red cells "artefact". Neither datasheet says what an artefact is. If both got the same name, a model trained on Ghana would only know the big blobs and would miss Uganda's dots, so the Ghana to Uganda result would look worse just because of a naming difference. So the main model learns only parasite and white blood cell, and artefact boxes count as background (not a parasite, not a white blood cell). We keep the artefact boxes in the table, and a version with artefact as a class will be one of the comparisons.
+5. We looked for objects with two boxes and two different names. Ghana has 187 of them, and 180 involve "gametocyte". Uganda has 14, and 10 involve "artefact". After the merge, 182 are simply one parasite with two boxes, so we kept one box. The other 19 really disagree (for example parasite vs white blood cell), so we kept both boxes and flagged them for an expert.
+6. We put whole capture sessions into 5 teams (folds) per country, with about 200 photos in each team (Ghana has 32 sessions, Uganda 40). Photos from one sitting are near twins. If one were in training and the other in testing, the test would be too easy (data leakage).
+7. We saved the result as `boxes_final.csv` (49,759 boxes) and `photo_folds.csv` (2,014 photos with their session and team).
+
+Main findings:
+
+- Ghana's "gametocyte" label is unreliable. It was given to small specks and even to white blood cells, while real gametocytes are large.
+- "Artefact" means different things in Ghana and Uganda, and Uganda's artefacts can look like parasites.
+- Very little had to change: 192 boxes removed and 38 flagged, out of about 50,000.
+
+| Site | Parasite | White blood cell | Artefact |
+|---|---|---|---|
+| Ghana | 41,758 | 1,205 | 307 |
+| Uganda | 5,271 | 265 | 953 |
+
+# Step 1: one class list for both countries, and no empty boxes
+
+```{r class-map}
+library(tidyverse)
+folder <- "C:/Users/User/Downloads/lacuna folder"
+
+# the boxes we fixed in the audit (Uganda from the CSV, no duplicates)
+boxes <- read_csv(file.path(folder, "boxes_clean.csv"), col_types = cols(image = "c"))
+
+# the class map: each original class and the shared class it becomes
+class_map <- tribble(
+  ~site,    ~class_id, ~original,          ~shared,
+  "Ghana",  0,         "gametocyte",       "parasite",
+  "Ghana",  1,         "trophozoite",      "parasite",
+  "Ghana",  2,         "other stage",      "parasite",
+  "Ghana",  3,         "white blood cell", "wbc",
+  "Ghana",  4,         "artefact",         "artefact",
+  "Ghana",  5,         "ring stage",       "parasite",
+  "Uganda", 0,         "trophozoite",      "parasite",
+  "Uganda", 1,         "white blood cell", "wbc",
+  "Uganda", 2,         "gametocyte",       "parasite",
+  "Uganda", 3,         "parasitized cell", "parasite",
+  "Uganda", 4,         "artefact",         "artefact"
+)
+write_csv(class_map, file.path(folder, "class_map.csv"))
+
+# rule 1: drop boxes with no size. rule 2: add the shared class (we keep the original too)
+boxes <- boxes |>
+  filter(w > 0, h > 0) |>
+  left_join(class_map, by = c("site", "class_id"))
+
+boxes |> count(site, shared, name = "boxes")
+```
+
+
+```{r}
+library(magick)
+ghana_img  <- "C:/Users/User/Downloads/dataverse_files/Ghana/Thin_Images_Ghana/Thin Images Ghana/Thin Images With Annotations/images"
+uganda_img <- "C:/Users/User/Downloads/dataverse_files/Uganda/Thin_Uganda/images"
+
+artefact_tiles <- function(this_site) {
+  set.seed(1)
+  picks  <- boxes |> filter(site == this_site, shared == "artefact") |> slice_sample(n = 12)
+  folder <- if (this_site == "Ghana") ghana_img else uganda_img
+  tiles <- pmap(picks, function(image, xc, yc, w, h, ...) {
+    img <- image_read(file.path(folder, paste0(image, ".jpg")))
+    if (this_site == "Ghana") img <- image_orient(img)   # Ghana boxes were drawn on the turned photos
+    W <- image_info(img)$width
+    H <- image_info(img)$height
+    side <- 2 * max(w * W, h * H)                          # a square twice the size of the box
+    tile <- image_crop(img, geometry_area(side, side, max(0, xc * W - side / 2), max(0, yc * H - side / 2))) |>
+      image_resize("150x150") |>
+      image_extent("150x150", color = "white")
+    image_destroy(img)
+    tile
+  })
+  image_join(tiles) |>
+    image_montage(tile = "6x", geometry = "150x150+3+3") |>
+    image_border("white", "0x35") |>
+    image_annotate(paste(this_site, "artefacts"), size = 24, gravity = "north") |>
+    image_convert(format = "png")
+}
+
+artefact_tiles("Ghana")
+artefact_tiles("Uganda")
+```
+some of Uganda's dots sit inside red cells, and a parasite can look like a small dot inside a red cell too. A model will find these hard to tell apart. same label and different things as seen in the images
+
+```{r}
+# the same object labelled twice
+overlap_pairs <- function(d) {
+  if (nrow(d) < 2) return(tibble())
+  x1 <- d$xc - d$w / 2; x2 <- d$xc + d$w / 2
+  y1 <- d$yc - d$h / 2; y2 <- d$yc + d$h / 2
+  inter <- pmax(0, outer(x2, x2, pmin) - outer(x1, x1, pmax)) *
+           pmax(0, outer(y2, y2, pmin) - outer(y1, y1, pmax))
+  area <- d$w * d$h
+  iou  <- inter / (outer(area, area, "+") - inter)
+  idx  <- which(upper.tri(iou) & iou > 0.5 & outer(d$original, d$original, "!="), arr.ind = TRUE)
+  tibble(box_a = d$box_id[idx[, 1]], box_b = d$box_id[idx[, 2]],
+         class_a = d$original[idx[, 1]], class_b = d$original[idx[, 2]],
+         same_shared = d$shared[idx[, 1]] == d$shared[idx[, 2]])
+}
+
+boxes <- boxes |> mutate(box_id = row_number())    # a number for every box
+pairs <- boxes |>
+  group_by(site, image) |>
+  group_modify(\(d, k) overlap_pairs(d)) |>
+  ungroup()
+
+# which classes were given to the same object, and do they become the same shared class?
+pairs |>
+  mutate(classes = paste(pmin(class_a, class_b), "+", pmax(class_a, class_b))) |>
+  count(site, classes, same_shared, sort = TRUE, name = "objects")
+```
+
+- Ghana: 187 boxes have two tags. Almost always one tag says "gametocyte" and the other says "trophozoite" or "ring". So Ghana's labellers were often unsure about gametocytes.
+- Uganda: 14 boxes have two tags. Usually one says "artefact" and the other says "parasite" or "white blood cell". So Uganda's labellers were sometimes unsure whether something was dirt or a parasite.
+
+```{r}
+one <- pairs |> filter(site == "Ghana", !same_shared) |> slice(1)
+two_boxes <- boxes |> filter(box_id %in% c(one$box_a, one$box_b))
+
+img <- image_read(file.path(ghana_img, paste0(one$image, ".jpg"))) |> image_orient()
+W <- image_info(img)$width
+H <- image_info(img)$height
+img <- image_draw(img)
+rect((two_boxes$xc - two_boxes$w / 2) * W, (two_boxes$yc - two_boxes$h / 2) * H,
+     (two_boxes$xc + two_boxes$w / 2) * W, (two_boxes$yc + two_boxes$h / 2) * H,
+     border = c("yellow", "cyan"), lwd = 8)
+dev.off()
+img |>
+  image_scale("1200") |>
+  image_border("white", "0x40") |>
+  image_annotate(paste("Photo", one$image, ":  yellow =", two_boxes$original[1],
+                       "  blue =", two_boxes$original[2]), size = 26, gravity = "north")
+cx <- mean(two_boxes$xc) * W      # centre of the two boxes, in pixels
+cy <- mean(two_boxes$yc) * H
+img <- image_draw(img)
+symbols(cx, cy, circles = 250, inches = FALSE, add = TRUE, fg = "red", lwd = 15)
+dev.off()
+img |> image_scale("800")
+
+# 2. zoom in: cut out a small square around the spot and make it big
+img |> image_crop(geometry_area(400, 400, cx - 200, cy - 200)) |> image_scale("600")
+
+```
+Photo 1317 (Ghana): one object with two boxes, one labelled "ring stage" (blue) and one labelled "white blood cell" (yellow).
+
+
+
+
+```{r}
+groups <- read_csv(file.path(folder, "photo_groups.csv"), col_types = cols(.default = "c"))
+
+# 2. how many photos each session has
+sessions <- groups |> count(site, group, name = "photos")
+
+# 3. think 5 folds are okay for this right.
+#    biggest sessions first, each one goes to the team with the fewest photos so far
+make_folds <- function(s) {
+  s <- s |> arrange(desc(photos))
+  team_photos <- rep(0, 5)
+  s$fold <- NA
+  for (i in seq_len(nrow(s))) {
+    smallest <- which.min(team_photos)
+    s$fold[i] <- smallest
+    team_photos[smallest] <- team_photos[smallest] + s$photos[i]
+  }
+  s
+}
+sessions <- sessions |> group_by(site) |> group_modify(\(s, k) make_folds(s)) |> ungroup()
+
+# 4. give every box its session and its team
+boxes <- boxes |>
+  select(-any_of(c("group", "fold"))) |>     # remove old session/team columns, so the chunk can be run again
+  left_join(groups |> select(site, image, group), by = c("site", "image")) |>
+  left_join(sessions |> select(site, group, fold), by = c("site", "group"))
+
+# 5. check: how many sessions and photos are in each team
+sessions |>
+  group_by(site, fold) |>
+  summarise(sessions = n(), photos = sum(photos), .groups = "drop")
+```
+
+inoder to avoid data leakage we will split the folds by sessions.
+
+
+```{r}
+extra_box <- pairs |> filter(same_shared) |> pull(box_b)
+disagree  <- pairs |> filter(!same_shared)
+boxes <- boxes |>
+  filter(!box_id %in% extra_box) |>
+  mutate(flag_two_labels = box_id %in% c(disagree$box_a, disagree$box_b))
+
+# B. save the final clean box table
+boxes_final <- boxes |>
+  select(site, image, class_id, original, shared, xc, yc, w, h, flag_two_labels, group, fold)
+write_csv(boxes_final, file.path(folder, "boxes_final.csv"))
+
+# C. save every photo with its session and team
+photo_folds <- groups |> left_join(sessions |> select(site, group, fold), by = c("site", "group"))
+write_csv(photo_folds, file.path(folder, "photo_folds.csv"))
+
+# D. check what we saved
+boxes_final |> count(site, shared, name = "boxes")
+
+```
+

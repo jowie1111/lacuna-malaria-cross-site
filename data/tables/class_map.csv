@@ -1,0 +1,12 @@
+site,class_id,original,shared
+Ghana,0,gametocyte,parasite
+Ghana,1,trophozoite,parasite
+Ghana,2,other stage,parasite
+Ghana,3,white blood cell,wbc
+Ghana,4,artefact,artefact
+Ghana,5,ring stage,parasite
+Uganda,0,trophozoite,parasite
+Uganda,1,white blood cell,wbc
+Uganda,2,gametocyte,parasite
+Uganda,3,parasitized cell,parasite
+Uganda,4,artefact,artefact

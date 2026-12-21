@@ -1,0 +1,407 @@
+---
+title: "Lacuna Malaria thin smears: Ghana vs Uganda annotation audit"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    df_print: kable
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(magick)
+
+data_dir   <- "C:/Users/User/Downloads/dataverse_files"
+ghana_dir  <- file.path(data_dir, "Ghana/Thin_Images_Ghana/Thin Images Ghana/Thin Images With Annotations")
+uganda_dir <- file.path(data_dir, "Uganda/Thin_Uganda")
+info_file  <- "C:/Users/User/Downloads/lacuna folder/photo_info.csv"
+```
+
+# Main findings {.unnumbered}
+
+1. Both thin-smear sets are complete and tidy at file level. Ghana has 1,011 images and Uganda 1,003, every image has a label file, and no image is empty.
+2. The two sites use different class lists, and the same class number means different things at each site. Ghana labels parasites by stage, while 78% of Uganda boxes are whole "Parasitized cell" boxes with no stage and Uganda has no ring class.
+3. Ghana's class list (label.txt) was written while the dataset was being packed. Its class 0, "gametocyte", is the largest Ghana class (16,499 boxes, against 12 gametocytes in all of Uganda).
+4. Ghana is several batches, not one. Nearly all ring-stage boxes come from the Samsung photos, while the LG and no-EXIF photos have no rings and are about two thirds "gametocyte". The class numbers may not mean the same thing in every Ghana batch, and this needs an expert to check.
+5. Ghana photos carry 3.5 times as many boxes as Uganda photos (95% CI 3.27 to 3.76), but inside Ghana the Samsung batch alone carries 2.8 times as many as the iPhone batch. The density gap between the countries can't be put down to geography alone.
+6. Seven phone models took the photos and none was used at both sites, so site and phone are confounded. Resolution varies about sixfold, and a check on Ghana Samsung photos shows the boxes were drawn after the photos' rotation flag was applied.
+
+# Aim and data
+
+The Lacuna Malaria dataset (Harvard Dataverse, doi:10.7910/DVN/VEADSE, version 5) holds smartphone photos of blood smears taken through a microscope in Ghana and Uganda. The Ghana and Uganda thin-smear sets were annotated under different class lists, box conventions and densities. This report is the audit stage of a cross-site study: it describes what is in each set and where the two differ, before any harmonization protocol or Ghana to Uganda model training. All counts below come from the label files themselves.
+
+# Files: do images and labels pair up?
+
+```{r files}
+files <- bind_rows(
+  tibble(site = "Ghana",  kind = "image", file = list.files(file.path(ghana_dir, "images"))),
+  tibble(site = "Ghana",  kind = "label", file = list.files(file.path(ghana_dir, "labels_yolo"))),
+  tibble(site = "Uganda", kind = "image", file = list.files(file.path(uganda_dir, "images"))),
+  tibble(site = "Uganda", kind = "label", file = list.files(file.path(uganda_dir, "Labels-YOLO")))
+) |>
+  mutate(name = tools::file_path_sans_ext(file), ext = tools::file_ext(file))
+
+files |> count(site, kind, ext)
+
+files |>
+  group_by(site, name) |>
+  summarise(has_image = any(kind == "image"), has_label = any(kind == "label"), .groups = "drop") |>
+  count(site, has_image, has_label)
+```
+
+Both folders hold only .jpg images and .txt label files. Ghana has 1,011 images and 1,011 label files, Uganda 1,003 and 1,003, and every image has a label file with the same name. The datasheets describe about 1,000 thin-smear images per site (the 4,000 images in the Uganda paper are 3,000 thick and 1,000 thin), so both thin sets are essentially complete.
+
+# Boxes and class labels
+
+```{r boxes-and-classes}
+read_labels <- function(folder, site) {
+  tibble(file = list.files(folder, full.names = TRUE)) |>
+    mutate(image = tools::file_path_sans_ext(basename(file)),
+           line  = map(file, \(f) readLines(f, warn = FALSE))) |>
+    unnest(line) |>
+    mutate(line = str_squish(line)) |>
+    filter(line != "") |>
+    separate_wider_delim(line, delim = " ", names = c("class_id", "xc", "yc", "w", "h")) |>
+    mutate(site = site, class_id = as.integer(class_id), across(c(xc, yc, w, h), as.numeric)) |>
+    select(site, image, class_id, xc, yc, w, h)
+}
+
+boxes <- bind_rows(read_labels(file.path(ghana_dir, "labels_yolo"), "Ghana"),
+                   read_labels(file.path(uganda_dir, "Labels-YOLO"), "Uganda"))
+
+ghana_names <- readLines(file.path(ghana_dir, "label.txt"), warn = FALSE)
+ghana_names <- ghana_names[str_trim(ghana_names) != ""]
+ghana_names <- tibble(class_id = seq_along(ghana_names) - 1L, class_name = ghana_names)
+
+uganda_csv <- read_csv(file.path(uganda_dir, "Labels-CSV.csv"), show_col_types = FALSE)
+
+boxes |> count(site, name = "total_boxes")
+```
+
+The Ghana thin-smear set contains 43,459 boxes across 1,011 images (about 43 per image) and the Uganda set 12,288 boxes across 1,003 images (about 12 per image). Every label line had the expected five fields.
+
+## Ghana classes
+
+```{r ghana-classes}
+boxes |>
+  filter(site == "Ghana") |>
+  count(class_id, name = "boxes") |>
+  left_join(ghana_names, by = "class_id") |>
+  mutate(share_percent = round(100 * boxes / sum(boxes), 1))
+```
+
+Ghana uses six classes from its label.txt, one more than its datasheet lists, and "other stage" appears only once. Three classes make up almost all boxes: class 0 (gametocyte in label.txt) at 38.0%, ring stage at 29.9% and trophozoite at 28.7%. White blood cells are 2.8% and artefacts 0.7%. There is no schizont class. The class listed as gametocyte is the largest Ghana class with 16,499 boxes, against 12 gametocytes in Uganda, so the meaning of class 0 is treated as unverified.
+
+## Where label.txt comes from
+
+```{r labeltxt-origin}
+rar_file <- file.path(data_dir, "Ghana/Thin_Images_Ghana.rar")
+listing  <- system2("C:/Program Files/7-Zip/7z.exe", c("l", shQuote(rar_file)), stdout = TRUE)
+listing[str_detect(listing, "label.txt|ipynb")]
+
+tibble(file = c(file.path(ghana_dir, "label.txt"),
+                list.files(file.path(ghana_dir, "labels_yolo"), full.names = TRUE),
+                list.files(file.path(ghana_dir, "images"), full.names = TRUE))) |>
+  mutate(kind = case_when(basename(file) == "label.txt"      ~ "label.txt",
+                          str_detect(file, "labels_yolo")    ~ "label files (.txt)",
+                          TRUE                               ~ "images (.jpg)"),
+         modified = file.mtime(file)) |>
+  group_by(kind) |>
+  summarise(files = n(), earliest = min(modified), latest = max(modified))
+```
+
+The label.txt file is part of the original Dataverse archive (Thin_Images_Ghana.rar), so it was supplied by the dataset creators. All files in the archive carry dates from 30 June 2023, the day version 1 was published: the label files were saved between 02:37 and 09:56, the images between 03:11 and 10:00, and label.txt at 11:26, after everything else and four minutes before a notebook in the same folder. Since annotation took place over several months, these are packing dates rather than annotation dates. They show that label.txt was written or last edited while the dataset was being packed, so it cannot be assumed to be the exact class list used during annotation.
+
+## Uganda classes and the two class maps
+
+```{r class-map}
+uganda_ids   <- boxes |> filter(site == "Uganda") |> count(class_id, name = "boxes")
+uganda_names <- uganda_csv |> count(Class, name = "boxes")
+stopifnot(anyDuplicated(uganda_ids$boxes) == 0)   # matching by count only works if every count is unique
+
+uganda_map <- inner_join(uganda_ids, uganda_names, by = "boxes") |> rename(class_name = Class)
+uganda_map
+
+full_join(ghana_names |> rename(ghana = class_name),
+          uganda_map |> select(class_id, uganda = class_name),
+          by = "class_id")
+```
+
+The Uganda YOLO files carry only class numbers. The CSV that ships with them has names, and because each class has a different box count, numbers and names can be matched by count: 0 Trophozoite (534), 1 WBC (402), 2 Gametocyte (12), 3 Parasitized cell (9,637) and 4 Artifact (1,703). This checks totals, not individual boxes. Most Uganda boxes (78%) mark whole parasitized cells without a stage, whereas Ghana labels parasites by stage, so the two sites use different annotation units. Side by side, the two maps agree only for class 4 (artefact). Class 0 is gametocyte in Ghana and Trophozoite in Uganda, class 3 is white blood cell in Ghana and Parasitized cell in Uganda, and Uganda has no ring class. Any pooled training or cross-site test needs a mapping by name, not by number.
+
+## An example Uganda label file
+
+```{r uganda-example}
+readLines(file.path(uganda_dir, "Labels-YOLO", "1660560579642.txt"), n = 5, warn = FALSE)
+image_read(file.path(uganda_dir, "images", "1660560579642.jpg")) |> image_scale("800")
+```
+
+The label file for Uganda image 1660560579642 has two lines, and they are identical. The box covers about 32% of the image width and 17% of its height, far bigger than a single red cell. How often duplicate or oversized boxes occur across the whole set hasn't been checked yet.
+
+# Boxes per photo
+
+```{r boxes-per-photo}
+per_image <- boxes |> count(site, image, name = "n_boxes")
+
+per_image |>
+  group_by(site) |>
+  summarise(photos = n(), fewest = min(n_boxes), q25 = quantile(n_boxes, 0.25),
+            median = median(n_boxes), mean = round(mean(n_boxes), 1),
+            q75 = quantile(n_boxes, 0.75), most = max(n_boxes))
+```
+
+Every image at both sites has at least one box, so neither set contains empty images. A typical Ghana image has 24 boxes (the median) against 11 in Uganda, so the typical gap is about two to one, smaller than the 3.5 to one gap in the averages. The Ghana average (43.0) sits well above its median because a minority of very crowded images pulls it up: the busiest Ghana image has 271 boxes, and the middle half of Ghana images ranges from 14 to 61. Uganda's counts are much more even, with a mean of 12.3 against a median of 11, a middle half between 8 and 16, and a maximum of 54.
+
+# Phones and image sizes
+
+```{r phones-and-sizes}
+read_info <- function(path) {
+  img  <- image_read(path)
+  size <- image_info(img)
+  meta <- image_attributes(img)
+  image_destroy(img)
+  get <- function(key) {
+    v <- meta$value[meta$property == key]
+    if (length(v) > 0) v[1] else NA_character_
+  }
+  tibble(width = size$width, height = size$height, make = get("exif:Make"),
+         model = get("exif:Model"), taken = get("exif:DateTimeOriginal"))
+}
+
+# reading 2,014 photos takes a few minutes, so the result is saved once and reused
+if (file.exists(info_file)) {
+  photo_info <- read_csv(info_file, col_types = cols(.default = "c", width = "i", height = "i"))
+} else {
+  photos <- bind_rows(tibble(site = "Ghana",  path = list.files(file.path(ghana_dir, "images"), full.names = TRUE)),
+                      tibble(site = "Uganda", path = list.files(file.path(uganda_dir, "images"), full.names = TRUE)))
+  photo_info <- photos |>
+    mutate(image = tools::file_path_sans_ext(basename(path)), info = map(path, read_info)) |>
+    unnest(info) |>
+    select(-path)
+  write_csv(photo_info, info_file)
+}
+
+photo_info <- photo_info |>
+  mutate(phone = if_else(is.na(model), "no phone info", paste(make, model)))
+
+photo_info |> count(site, phone, width, height, name = "photos")
+```
+
+The Ghana images come from three phone models plus a group with no phone information: Samsung SM-A022F (622 images, mostly 4096 x 3072), iPhone 7 Plus (199, mostly 3024 x 4032), LG-H815 (71, of which 55 are square 2976 x 2976 crops and 16 each have a unique size) and 119 images with no EXIF data, all 960 x 1280. In total Ghana has 24 distinct image sizes, and about 19 images have one-off sizes that suggest manual cropping. The 119 small images without phone information were probably re-saved or passed through a messaging app, and are flagged for a sensitivity analysis. Uganda is far more uniform: Xiaomi Redmi 8 (499 images, all 4032 x 3016), Samsung SM-G955U (500, all 1920 x 1080) and four images from a second Xiaomi model (4160 x 3120). No phone model was used at both sites, so site and phone are confounded. Because resolution varies about sixfold between phones, box sizes in pixels cannot be compared across phones without a physical reference.
+
+# Batches inside each country
+
+```{r phone-tables}
+per_image |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  group_by(site, phone) |>
+  summarise(photos = n(), q25 = quantile(n_boxes, 0.25), median = median(n_boxes),
+            mean = round(mean(n_boxes), 1), q75 = quantile(n_boxes, 0.75),
+            most = max(n_boxes), .groups = "drop")
+```
+
+```{r plot-boxes-per-photo, fig.width = 10, fig.height = 5.5}
+set.seed(1)
+plot_data <- per_image |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  mutate(phone = phone |> str_remove("^Apple |^LG Electronics ") |> str_replace("^samsung", "Samsung")) |>
+  add_count(site, phone, name = "photos") |>
+  mutate(phone = paste0(phone, "\n(", photos, " photos)"),
+         phone = fct_reorder(phone, n_boxes, median))
+
+ggplot(plot_data, aes(x = phone, y = n_boxes, colour = site)) +
+  geom_jitter(width = 0.2, alpha = 0.35, size = 1.2) +
+  geom_boxplot(fill = NA, colour = "grey20", outlier.shape = NA, width = 0.5) +
+  scale_y_log10(breaks = c(1, 3, 10, 30, 100, 300)) +
+  scale_colour_manual(values = c(Ghana = "#257de0", Uganda = "#f47230"), guide = "none") +
+  facet_grid(~ site, scales = "free_x", space = "free_x") +
+  labs(title = "Boxes per photo, by phone",
+       subtitle = "One dot per photo. The box shows the middle half of photos, the line in it is the median.",
+       x = NULL, y = "Boxes per photo (log scale)") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+        axis.text.x = element_text(size = 9))
+```
+
+*Figure 1. Boxes per photo for each phone, one dot per photo, on a log scale. Uganda's phones sit at the same level with a narrow spread (medians 11 and 12), while in Ghana the Samsung and LG photos sit well above the iPhone and no-EXIF photos, and the Samsung photos range from 1 to 271 boxes.*
+
+```{r plot-class-mix, fig.width = 10, fig.height = 5}
+# give the classes common names so the colours mean the same thing at both sites
+class_names <- bind_rows(ghana_names |> mutate(site = "Ghana"),
+                         uganda_map |> select(class_id, class_name) |> mutate(site = "Uganda")) |>
+  mutate(key = str_to_lower(str_trim(class_name)),
+         class_name = case_when(key == "ring stage"                    ~ "Ring stage",
+                                key == "trophozoite"                   ~ "Trophozoite",
+                                key == "gametocyte"                    ~ "Gametocyte",
+                                key == "parasitized cell"              ~ "Parasitized cell",
+                                key %in% c("white blood cell", "wbc")  ~ "White blood cell",
+                                key %in% c("artefacts", "artifact")    ~ "Artefact",
+                                TRUE                                   ~ "Other stage")) |>
+  select(-key)
+
+class_mix <- boxes |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  left_join(class_names, by = c("site", "class_id")) |>
+  filter(class_name != "Other stage") |>                       # only 1 box in all of Ghana
+  mutate(phone = phone |> str_remove("^Apple |^LG Electronics ") |> str_replace("^samsung", "Samsung")) |>
+  count(site, phone, class_name) |>
+  group_by(site, phone) |>
+  mutate(share = n / sum(n)) |>
+  ungroup() |>
+  mutate(class_name = factor(class_name, levels = c("Ring stage", "Trophozoite", "Gametocyte",
+                                                    "Parasitized cell", "White blood cell", "Artefact")))
+
+ggplot(class_mix, aes(x = share, y = phone, fill = class_name)) +
+  geom_col(colour = "white", linewidth = 0.6, position = position_stack(reverse = TRUE)) +
+  geom_text(aes(label = if_else(share >= 0.08, scales::percent(share, accuracy = 1), "")),
+            position = position_stack(vjust = 0.5, reverse = TRUE), size = 3.3, colour = "grey10") +
+  scale_x_continuous(labels = scales::percent, expand = c(0, 0)) +
+  scale_fill_manual(values = c("Ring stage" = "#257de0", "Trophozoite" = "#f47230", "Gametocyte" = "#00b894",
+                               "Parasitized cell" = "#f2a600", "White blood cell" = "#ee7fac", "Artefact" = "#008a17")) +
+  facet_grid(site ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "What the boxes are labelled as, by phone",
+       subtitle = "Share of each phone's boxes. Class names as given in label.txt (Ghana) and Labels-CSV.csv (Uganda).",
+       x = "Share of boxes", y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(), legend.position = "top", strip.text.y = element_text(angle = 0))
+```
+
+*Figure 2. Share of each phone's boxes by class, using the class names from label.txt (Ghana) and Labels-CSV.csv (Uganda). Ring-stage boxes appear only on the Samsung photos (38%), while the LG and no-EXIF photos are about two thirds gametocyte. Uganda's two main phones are both mostly Parasitized cell. The Xiaomi M2004J19C bar rests on only 4 photos.*
+
+Splitting the boxes by phone shows that the Ghana set is not one consistent batch. Photos from the Samsung SM-A022F (622) have a median of 35 boxes and a mean of 54.6, and they hold most of the crowded photos. iPhone photos have a median of 17 and the 119 photos without EXIF a median of 21. The class mix differs even more. Class 5 (ring stage in label.txt) makes up 38.2% of Samsung boxes, 0.1% of iPhone boxes and none of the LG or no-EXIF boxes, so nearly all 12,988 ring boxes come from one phone. On the LG and no-EXIF photos, class 0 (gametocyte in label.txt) makes up 68.6% and 65.9% of boxes. Rings are usually the most common stage in a falciparum smear and gametocytes a small minority, so this pattern suggests the class numbers may not mean the same thing in every Ghana batch. In Uganda the two main phones look alike (median 11 and 12 boxes per photo, with Parasitized cell at 70.2% and 85.6% of boxes), although the Redmi 8 photos have more Artifact boxes (19.4% against 9.1%). The four photos from the third Xiaomi phone, taken in July 2023, contain only Trophozoite and Artifact boxes. Within Ghana, phone and annotation batch seem to go together, so a difference between Ghana phones can't be read as a camera effect alone.
+
+# Visual check of the Ghana class labels
+
+```{r gallery-functions}
+# cut out the box (a bit wider) and shrink it to a 150 px tile
+crop_box <- function(img, xc, yc, w, h) {
+  W <- image_info(img)$width
+  H <- image_info(img)$height
+  bw <- 1.6 * w * W
+  bh <- 1.6 * h * H
+  x0 <- max(0, xc * W - bw / 2)
+  y0 <- max(0, yc * H - bh / 2)
+  image_crop(img, geometry_area(bw, bh, x0, y0)) |>
+    image_resize("150x150") |>
+    image_extent("150x150", color = "white")
+}
+
+# 12 random boxes of one class from one phone, as a grid of tiles
+gallery <- function(this_site, this_phone, this_class, n = 12, rotate = TRUE) {
+  set.seed(2026)
+  picks <- boxes |>
+    left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+    filter(site == this_site, phone == this_phone, class_id == this_class) |>
+    slice_sample(n = n)
+  folder <- if (this_site == "Ghana") file.path(ghana_dir, "images") else file.path(uganda_dir, "images")
+  tiles <- pmap(picks, function(image, xc, yc, w, h, ...) {
+    img <- image_read(file.path(folder, paste0(image, ".jpg")))
+    if (rotate) img <- image_orient(img)            # apply the phone's rotation flag
+    tile <- crop_box(img, xc, yc, w, h)
+    image_destroy(img)
+    tile
+  })
+  title <- paste(this_site, "|", this_phone, "| class", this_class, if (!rotate) "| rotation flag ignored" else "")
+  image_join(tiles) |>
+    image_montage(tile = "6x", geometry = "150x150+3+3") |>
+    image_border("white", "0x35") |>
+    image_annotate(title, size = 24, gravity = "north") |>
+    image_convert(format = "png")
+}
+```
+
+## Which way round were the boxes drawn?
+
+Many phones store a photo sideways and add a flag that says "turn this 90 degrees". White blood cells are large and easy to recognise, so they show which version the annotators worked on.
+
+```{r rotation-check}
+gallery("Ghana", "samsung SM-A022F", 3, rotate = TRUE)
+gallery("Ghana", "samsung SM-A022F", 3, rotate = FALSE)
+```
+
+When the rotation flag is applied, each tile shows a white blood cell in the middle. When it is ignored, most tiles show background or the edge of the field. The Ghana boxes were drawn on the rotated photos, so any tool that reads these images must apply the rotation flag before using the boxes.
+
+## Class 0 and class 5 up close
+
+```{r class-gallery}
+gallery("Ghana", "LG Electronics LG-H815", 0)
+gallery("Ghana", "no phone info", 0)
+gallery("Ghana", "samsung SM-A022F", 0)
+gallery("Ghana", "samsung SM-A022F", 5)
+```
+
+A visual check of 12 random crops per class could not settle whether the Ghana class numbers mean the same thing in every batch. Ring-stage parasites are small and the crops are blurry at this zoom, so judging parasite stage needs a trained microscope reader. We record this as an open question for expert review, and the batch pattern in the previous section stands as the main evidence for now.
+
+# How much do box counts differ?
+
+```{r count-models}
+# the spread (variance) is far bigger than the average, so a plain Poisson model would be wrong
+per_image |>
+  group_by(site) |>
+  summarise(mean = round(mean(n_boxes), 1), variance = round(var(n_boxes), 1))
+
+# Ghana vs Uganda
+m_site <- MASS::glm.nb(n_boxes ~ site, data = per_image |> mutate(site = fct_relevel(site, "Uganda")))
+broom::tidy(m_site, exponentiate = TRUE, conf.int = TRUE) |>
+  select(term, estimate, conf.low, conf.high, p.value)
+
+# inside Ghana, each phone against the iPhone
+ghana_photos <- per_image |>
+  filter(site == "Ghana") |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image"))
+m_phone <- MASS::glm.nb(n_boxes ~ phone, data = ghana_photos)
+broom::tidy(m_phone, exponentiate = TRUE, conf.int = TRUE) |>
+  select(term, estimate, conf.low, conf.high, p.value)
+
+# overall test: does knowing the phone help at all?
+m_none <- MASS::glm.nb(n_boxes ~ 1, data = ghana_photos)
+anova(m_none, m_phone)
+```
+
+```{r plot-ratios, fig.width = 9, fig.height = 4.5}
+ratios <- bind_rows(
+  broom::tidy(m_site,  exponentiate = TRUE, conf.int = TRUE) |> mutate(group = "Between countries"),
+  broom::tidy(m_phone, exponentiate = TRUE, conf.int = TRUE) |> mutate(group = "Inside Ghana")
+) |>
+  filter(term != "(Intercept)") |>
+  mutate(label = if_else(term == "siteGhana", "Ghana vs Uganda",
+                         term |> str_remove("^phone") |> str_remove("^LG Electronics ") |>
+                           str_replace("^samsung", "Samsung") |> paste("vs iPhone")),
+         text  = sprintf("%.2f (%.2f to %.2f)", estimate, conf.low, conf.high),
+         label = fct_reorder(label, estimate))
+
+ggplot(ratios, aes(x = estimate, y = label)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0.15, colour = "#257de0", linewidth = 0.8) +
+  geom_point(size = 3, colour = "#257de0") +
+  geom_text(aes(label = text), vjust = -1.2, size = 3.3, colour = "grey20") +
+  scale_x_log10(breaks = c(0.5, 1, 2, 3, 4), limits = c(0.8, 4.2)) +
+  facet_grid(group ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "How many times as many boxes per photo",
+       subtitle = "Dot = estimate, line = 95% confidence interval. Dashed line at 1 = no difference.",
+       x = "Times as many boxes per photo (log scale)", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), strip.text.y = element_text(angle = 0))
+```
+
+*Figure 3. Rate ratios from the negative binomial models, with 95% confidence intervals, on a log scale. Ghana photos carry 3.51 times as many boxes as Uganda photos. Inside Ghana, Samsung (2.81) and LG (2.21) photos carry more than twice as many boxes as iPhone photos, while the photos without EXIF don't differ from the iPhone batch.*
+
+Box counts per photo are strongly overdispersed (Ghana mean 43.0, variance 1,989; Uganda mean 12.3, variance 36.7), so we modelled them with negative binomial regression. Ghana photos carry 3.5 times as many boxes as Uganda photos (95% CI 3.27 to 3.76, p < 0.001). Within Ghana, a likelihood ratio test shows that the phone batch matters (LR = 209 on 3 df, p < 0.001). Compared with the iPhone batch (19.4 boxes per photo, 95% CI 17.2 to 22.1), Samsung photos carry 2.81 times as many boxes (2.43 to 3.24) and LG photos 2.21 times as many (1.74 to 2.83), while the 119 photos without EXIF don't differ (1.11, 0.91 to 1.37). The iPhone is the reference only because R orders groups alphabetically, and choosing another batch wouldn't change the comparisons.
+
+The gap between batches inside Ghana comes close to the gap between the two countries, so the Ghana vs Uganda difference in box density can't be put down to geography alone. Nor can it be split into a phone part and a country part, because no phone model was used at both sites. A box count also mixes how many parasites a smear holds with how thoroughly it was annotated. Photos from the same slide aren't independent and slide IDs are missing, so these intervals are probably too narrow.
+
+# Still to do
+
+The audit so far covers files, class lists, box counts, phones and image sizes. These steps remain:
+
+1. Put confidence intervals on the class mix of each batch by resampling whole photos (a cluster bootstrap), to confirm that the ring-stage pattern isn't chance.
+2. Compare box sizes, using white blood cells as a physical ruler, to estimate how much the pixel scale differs between phones.
+3. Ask a trained microscope reader to review the Ghana class 0 and class 5 crops.
+4. Count duplicate and oversized boxes across both sets.
+5. Write the harmonization protocol (which classes map to which, and the alternative mappings for the sensitivity analysis).
+6. Group photos that likely come from the same slide, so that train and test splits keep them together.
+7. Train detectors on Ghana and test on Uganda, and the reverse, with confidence intervals.

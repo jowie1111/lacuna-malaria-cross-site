@@ -1,0 +1,869 @@
+---
+title: "Dataverse project"
+subtitle: "Annotation audit of the Lacuna Malaria thin smears, Ghana vs Uganda"
+author: "joseph maina"
+date: "2026-12-06"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    df_print: kable
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(magick)
+
+data_dir   <- "C:/Users/User/Downloads/dataverse_files"
+ghana_dir  <- file.path(data_dir, "Ghana/Thin_Images_Ghana/Thin Images Ghana/Thin Images With Annotations")
+uganda_dir <- file.path(data_dir, "Uganda/Thin_Uganda")
+info_file  <- "C:/Users/User/Downloads/lacuna folder/photo_info.csv"
+```
+
+# Main findings {.unnumbered}
+
+- Files are complete: Ghana 1,011 and Uganda 1,003 photos, all with label files.
+- The Uganda YOLO labels are wrong (wrong conversion formula), and almost half of Uganda's label rows are extra copies (5,796 of 6,492 boxes are written twice). We use the Uganda CSV instead.
+- The two sites use different classes, and the same class number means different things.
+- Ghana's labels change between phone batches (ring boxes almost only on Samsung photos). Ghana's "gametocyte" boxes are too small to be gametocytes.
+- Uganda boxes the whole infected cell, Ghana only the parasite (Uganda boxes about 2.5 to 3 times wider).
+- Ghana has many more boxes per photo than Uganda, and the number changes a lot between Ghana's phone batches.
+- Photos look different: Ghana photos have a big black border, and colour and brightness depend on the phone.
+- Photos are not independent (about 70 capture sessions), so splits and confidence intervals must use sessions.
+
+# Files: does every image have a label file?
+
+```{r files}
+files <- bind_rows(
+  tibble(site = "Ghana",  kind = "image", file = list.files(file.path(ghana_dir, "images"))),
+  tibble(site = "Ghana",  kind = "label", file = list.files(file.path(ghana_dir, "labels_yolo"))),
+  tibble(site = "Uganda", kind = "image", file = list.files(file.path(uganda_dir, "images"))),
+  tibble(site = "Uganda", kind = "label", file = list.files(file.path(uganda_dir, "Labels-YOLO")))
+) |>
+  mutate(name = tools::file_path_sans_ext(file),
+         ext  = tools::file_ext(file))
+
+# 1. which file types are in each folder?
+files |> count(site, kind, ext)
+
+# 2. does every image have a label file with the same name, and the other way round?
+files |>
+  group_by(site, name) |>
+  summarise(has_image = any(kind == "image"),
+            has_label = any(kind == "label"),
+            .groups = "drop") |>
+  count(site, has_image, has_label)
+```
+
+The official datasheets give n = 1,000 thin-smear images per site, but the folders hold a few more: 1,011 in Ghana and 1,003 in Uganda. Every image has a label file with the same name.
+
+# Boxes and classes
+
+```{r classes}
+read_labels <- function(folder, site) {
+  tibble(file = list.files(folder, full.names = TRUE)) |>
+    mutate(image = tools::file_path_sans_ext(basename(file)),
+           line  = map(file, \(f) readLines(f, warn = FALSE))) |>
+    unnest(line) |>
+    mutate(line = str_squish(line)) |>
+    filter(line != "") |>
+    separate_wider_delim(line, delim = " ",
+                         names = c("class_id", "xc", "yc", "w", "h")) |>
+    mutate(site = site,
+           class_id = as.integer(class_id),
+           across(c(xc, yc, w, h), as.numeric)) |>
+    select(site, image, class_id, xc, yc, w, h)
+}
+
+boxes <- bind_rows(
+  read_labels(file.path(ghana_dir, "labels_yolo"), "Ghana"),
+  read_labels(file.path(uganda_dir, "Labels-YOLO"), "Uganda")
+)
+
+ghana_names <- readLines(file.path(ghana_dir, "label.txt"), warn = FALSE)
+ghana_names <- ghana_names[str_trim(ghana_names) != ""]
+ghana_names <- tibble(class_id = seq_along(ghana_names) - 1L, class_name = ghana_names)
+
+uganda_csv <- read_csv(file.path(uganda_dir, "Labels-CSV.csv"), show_col_types = FALSE)
+
+boxes |> count(site, name = "total_boxes")                                                                   # A
+boxes |> filter(site == "Ghana") |> count(class_id, name = "boxes") |> left_join(ghana_names, by = "class_id") # B
+boxes |> filter(site == "Uganda") |> count(class_id, name = "boxes")                                         # C
+uganda_csv |> count(Class, name = "boxes")                                                                   # D
+```
+
+On average, Ghana photos have 43 boxes and Uganda photos 12. So Ghana drew about 3.5 times as many boxes per photo as Uganda, which points to different annotation practices at the two sites. The datasheets name the annotation tool but give no annotation instructions: makesense.ai for Ghana and the VGG Image Annotator for Uganda. So the two sites also used different labelling software.
+
+Ghana has 16,499 boxes labelled gametocyte, even though gametocytes are usually rare in blood smears, while Uganda has only 12. Ghana also has no schizont class.
+
+## Uganda's classes and the class map
+
+```{r class-map}
+# pair each Uganda class number with its name by matching the box counts
+uganda_ids   <- boxes |> filter(site == "Uganda") |> count(class_id, name = "boxes")
+uganda_names <- uganda_csv |> count(Class, name = "boxes")
+stopifnot(anyDuplicated(uganda_ids$boxes) == 0)   # every count is different, so the pairing is unambiguous
+
+uganda_map <- inner_join(uganda_ids, uganda_names, by = "boxes") |>
+  rename(class_name = Class)
+uganda_map
+
+# both countries side by side: what each class number means
+full_join(ghana_names |> rename(ghana = class_name),
+          uganda_map  |> select(class_id, uganda = class_name),
+          by = "class_id")
+```
+
+78% of Uganda's boxes mark an infected red blood cell (parasitized cell) without saying which parasite stage is inside it. Uganda has no ring class, and the class IDs don't mean the same thing at the two sites. Artefacts: 308 boxes in Ghana against 1,703 in Uganda.
+
+So there are three inconsistencies:
+
+- **Annotation granularity:** Ghana labels parasite stages, while Uganda mostly labels the whole infected red blood cell.
+- **Class IDs:** the same number stands for different classes in the two countries.
+- **Class imbalance:** Uganda's boxes are dominated by one class (parasitized cell, 78%).
+
+Note: these are the Uganda files as shipped; about half of the rows are duplicates (section 6).
+
+## Example of a Uganda label file
+
+```{r uganda-example}
+readLines(file.path(uganda_dir, "Labels-YOLO", "1660560579642.txt"), n = 5, warn = FALSE)
+
+image_read(file.path(uganda_dir, "images", "1660560579642.jpg")) |> image_scale("500")
+```
+
+This file has the same box twice. The box looks huge in the YOLO numbers only because of a conversion error (section 6); in the CSV it is a normal infected cell (201 x 211 pixels).
+
+# Phones and image sizes
+
+```{r phones-and-sizes}
+read_info <- function(path) {
+  img  <- image_read(path)
+  size <- image_info(img)
+  meta <- image_attributes(img)
+  image_destroy(img)   # free the memory straight away
+  get  <- function(key) {
+    v <- meta$value[meta$property == key]
+    if (length(v) > 0) v[1] else NA_character_
+  }
+  tibble(width = size$width, height = size$height,
+         make  = get("exif:Make"), model = get("exif:Model"),
+         taken = get("exif:DateTimeOriginal"))
+}
+
+if (file.exists(info_file)) {
+  photo_info <- read_csv(info_file, col_types = cols(.default = "c", width = "i", height = "i"))
+} else {
+  photos <- bind_rows(
+    tibble(site = "Ghana",  path = list.files(file.path(ghana_dir, "images"), full.names = TRUE)),
+    tibble(site = "Uganda", path = list.files(file.path(uganda_dir, "images"), full.names = TRUE))
+  )
+  photo_info <- photos |>
+    mutate(image = tools::file_path_sans_ext(basename(path)),
+           info  = map(path, read_info)) |>
+    unnest(info) |>
+    select(-path)
+  write_csv(photo_info, info_file)
+}
+
+photo_info <- photo_info |>
+  mutate(phone = if_else(is.na(model), "no phone info", paste(make, model)))
+photo_info |> count(site, phone, width, height, name = "photos")
+```
+
+Ghana's photos come from three phones plus 119 photos with no phone information, in 24 different image sizes. Uganda's photos come from three phones (almost all from two), and each phone has a single image size. No phone was used in both countries, so site and phone are mixed up (confounded).
+
+# Annotation density: boxes per photo
+
+Note: the Uganda counts here still include the duplicates (section 6), so the Ghana vs Uganda number is too low. Ghana-only results are not affected.
+
+## Each country
+
+```{r boxes-per-photo}
+per_image <- boxes |> count(site, image, name = "n_boxes")
+
+per_image |>
+  group_by(site) |>
+  summarise(photos = n(),
+            fewest = min(n_boxes),
+            q25    = quantile(n_boxes, 0.25),
+            median = median(n_boxes),
+            mean   = round(mean(n_boxes), 1),
+            q75    = quantile(n_boxes, 0.75),
+            most   = max(n_boxes))
+```
+
+Ghana has about 3.5 times as many boxes per image on average, so it has more annotations than Uganda. The interquartile range is 47 in Ghana (61 - 14) against 8 in Uganda (16 - 8), so Ghana's counts are much more spread out. Ghana's mean is above its median, so the counts are right-skewed: they are not evenly distributed, and some images received far more annotations than others.
+
+## Each phone
+
+```{r boxes-by-phone}
+per_image |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  group_by(site, phone) |>
+  summarise(photos = n(),
+            q25    = quantile(n_boxes, 0.25),
+            median = median(n_boxes),
+            mean   = round(mean(n_boxes), 1),
+            q75    = quantile(n_boxes, 0.75),
+            most   = max(n_boxes),
+            .groups = "drop")
+```
+
+```{r plot-boxes-per-photo, fig.width = 10, fig.height = 5.5}
+set.seed(1)
+plot_data <- per_image |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  mutate(phone = phone |> str_remove("^Apple |^LG Electronics ") |> str_replace("^samsung", "Samsung")) |>
+  add_count(site, phone, name = "photos") |>
+  mutate(phone = paste0(phone, "\n(", photos, " photos)"),
+         phone = fct_reorder(phone, n_boxes, median))
+
+ggplot(plot_data, aes(x = phone, y = n_boxes, colour = site)) +
+  geom_jitter(width = 0.2, alpha = 0.35, size = 1.2) +
+  geom_boxplot(fill = NA, colour = "grey20", outlier.shape = NA, width = 0.5) +
+  scale_y_log10(breaks = c(1, 3, 10, 30, 100, 300)) +
+  scale_colour_manual(values = c(Ghana = "#257de0", Uganda = "#f47230"), guide = "none") +
+  facet_grid(~ site, scales = "free_x", space = "free_x") +
+  labs(title = "Boxes per photo, by phone",
+       subtitle = "One dot per photo. The box shows the middle half of photos, the line in it is the median.",
+       x = NULL, y = "Boxes per photo (log scale)") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+        axis.text.x = element_text(size = 9))
+```
+
+## Is the difference real?
+
+Hypothesis 1 (between countries)
+
+- Null: Ghana and Uganda photos have, on average, the same number of boxes per photo.
+- Alternative: they differ.
+
+Hypothesis 2 (inside Ghana)
+
+- Null: every Ghana phone (batch) has the same average number of boxes per photo.
+- Alternative: some batches have more boxes than others.
+
+```{r count-model}
+# 1. The spread (variance) is far bigger than the average, so a plain Poisson model would be wrong
+per_image |>
+  group_by(site) |>
+  summarise(mean = round(mean(n_boxes), 1), variance = round(var(n_boxes), 1))
+
+# 2. Hypothesis 1, Ghana vs Uganda: how many times more boxes per photo, with a 95% CI
+m_site <- MASS::glm.nb(n_boxes ~ site, data = per_image |> mutate(site = fct_relevel(site, "Uganda")))
+broom::tidy(m_site, exponentiate = TRUE, conf.int = TRUE) |>
+  select(term, estimate, conf.low, conf.high, p.value)
+
+# 3. Hypothesis 2, inside Ghana: each phone (batch) compared with the iPhone
+ghana_photos <- per_image |>
+  filter(site == "Ghana") |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image"))
+m_phone <- MASS::glm.nb(n_boxes ~ phone, data = ghana_photos)
+broom::tidy(m_phone, exponentiate = TRUE, conf.int = TRUE) |>
+  select(term, estimate, conf.low, conf.high, p.value)
+
+# 4. Hypothesis 2, overall test: does knowing the phone help at all?
+m_none <- MASS::glm.nb(n_boxes ~ 1, data = ghana_photos)   # model that ignores the phone
+anova(m_none, m_phone)                                      # likelihood ratio test
+```
+
+```{r plot-ratios, fig.width = 9, fig.height = 4.5}
+ratios <- bind_rows(
+  broom::tidy(m_site,  exponentiate = TRUE, conf.int = TRUE) |> mutate(group = "Between countries"),
+  broom::tidy(m_phone, exponentiate = TRUE, conf.int = TRUE) |> mutate(group = "Inside Ghana")
+) |>
+  filter(term != "(Intercept)") |>
+  mutate(label = if_else(term == "siteGhana", "Ghana vs Uganda",
+                         term |> str_remove("^phone") |> str_remove("^LG Electronics ") |>
+                           str_replace("^samsung", "Samsung") |> paste("vs iPhone")),
+         text  = sprintf("%.2f (%.2f to %.2f)", estimate, conf.low, conf.high),
+         label = fct_reorder(label, estimate))
+
+ggplot(ratios, aes(x = estimate, y = label)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0.15, colour = "#257de0", linewidth = 0.8) +
+  geom_point(size = 3, colour = "#257de0") +
+  geom_text(aes(label = text), vjust = -1.2, size = 3.3, colour = "grey20") +
+  scale_x_log10(breaks = c(0.5, 1, 2, 3, 4), limits = c(0.8, 4.2)) +
+  facet_grid(group ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "How many times as many boxes per photo",
+       subtitle = "Dot = estimate, line = 95% confidence interval. Dashed line at 1 = no difference.",
+       x = "Times as many boxes per photo (log scale)", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), strip.text.y = element_text(angle = 0))
+```
+
+*The Ghana vs Uganda row still uses Uganda's duplicated counts (section 6), so it is too low.*
+
+So the phone groups have different average annotation counts. Box counts per photo are strongly overdispersed (Ghana mean 43.0, variance 1,989; Uganda mean 12.3, variance 36.7), so we modelled them with negative binomial regression. Ghana photos carry 3.5 times as many boxes as Uganda photos (95% CI 3.27 to 3.76, p < 0.001). Within Ghana, a likelihood ratio test shows that the phone batch matters (LR = 209 on 3 df, p < 0.001). Compared with the iPhone batch (19.4 boxes per photo, 95% CI 17.2 to 22.1), Samsung photos carry 2.81 times as many boxes (2.43 to 3.24) and LG photos 2.21 times as many (1.74 to 2.83), while the 119 photos without EXIF don't differ (1.11, 0.91 to 1.37).
+
+# Class mix: what the boxes are labelled as
+
+## Each phone
+
+```{r class-mix-by-phone}
+# class mix (% of boxes) per phone; columns are class numbers
+boxes |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  count(site, phone, class_id) |>
+  group_by(site, phone) |>
+  mutate(share_percent = round(100 * n / sum(n), 1)) |>
+  select(-n) |>
+  pivot_wider(names_from = class_id, values_from = share_percent, values_fill = 0, names_sort = TRUE)
+```
+
+```{r plot-class-mix, fig.width = 10, fig.height = 5}
+# give the classes common names so the colours mean the same thing at both sites
+class_names <- bind_rows(ghana_names |> mutate(site = "Ghana"),
+                         uganda_map |> select(class_id, class_name) |> mutate(site = "Uganda")) |>
+  mutate(key = str_to_lower(str_trim(class_name)),
+         class_name = case_when(key == "ring stage"                    ~ "Ring stage",
+                                key == "trophozoite"                   ~ "Trophozoite",
+                                key == "gametocyte"                    ~ "Gametocyte",
+                                key == "parasitized cell"              ~ "Parasitized cell",
+                                key %in% c("white blood cell", "wbc")  ~ "White blood cell",
+                                key %in% c("artefacts", "artifact")    ~ "Artefact",
+                                TRUE                                   ~ "Other stage")) |>
+  select(-key)
+
+class_mix <- boxes |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  left_join(class_names, by = c("site", "class_id")) |>
+  filter(class_name != "Other stage") |>                       # only 1 box in all of Ghana
+  mutate(phone = phone |> str_remove("^Apple |^LG Electronics ") |> str_replace("^samsung", "Samsung")) |>
+  count(site, phone, class_name) |>
+  group_by(site, phone) |>
+  mutate(share = n / sum(n)) |>
+  ungroup() |>
+  mutate(class_name = factor(class_name, levels = c("Ring stage", "Trophozoite", "Gametocyte",
+                                                    "Parasitized cell", "White blood cell", "Artefact")))
+
+ggplot(class_mix, aes(x = share, y = phone, fill = class_name)) +
+  geom_col(colour = "white", linewidth = 0.6, position = position_stack(reverse = TRUE)) +
+  geom_text(aes(label = if_else(share >= 0.08, scales::percent(share, accuracy = 1), "")),
+            position = position_stack(vjust = 0.5, reverse = TRUE), size = 3.3, colour = "grey10") +
+  scale_x_continuous(labels = scales::percent, expand = c(0, 0)) +
+  scale_fill_manual(values = c("Ring stage" = "#257de0", "Trophozoite" = "#f47230", "Gametocyte" = "#00b894",
+                               "Parasitized cell" = "#f2a600", "White blood cell" = "#ee7fac", "Artefact" = "#008a17")) +
+  facet_grid(site ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "What the boxes are labelled as, by phone",
+       subtitle = "Share of each phone's boxes. Class names as given in label.txt (Ghana) and Labels-CSV.csv (Uganda).",
+       x = "Share of boxes", y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(), legend.position = "top", strip.text.y = element_text(angle = 0))
+```
+
+Ghana's class distribution varies a lot by phone group. In particular, the LG and no-EXIF images have many gametocyte labels but almost no ring-stage labels, unlike the Samsung group.
+
+## Is the difference real?
+
+Hypothesis 3 (inside Ghana)
+
+- Null: every Ghana batch has the same chance that a photo contains at least one ring-stage box.
+- Alternative: the chance differs between batches.
+
+```{r class-mix-test}
+# one row per Ghana photo: its batch, how many boxes, how many are class 5 (ring) and class 0 ("gametocyte")
+ghana_photo_classes <- boxes |>
+  filter(site == "Ghana") |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  group_by(phone, image) |>
+  summarise(n_boxes = n(), ring = sum(class_id == 5), class0 = sum(class_id == 0), .groups = "drop")
+
+# Table 1: how many photos in each batch have at least one ring box (the photo is the unit)
+ghana_photo_classes |>
+  group_by(phone) |>
+  summarise(photos = n(), with_ring = sum(ring > 0)) |>
+  mutate(pct_with_ring = round(100 * with_ring / photos, 1),
+         ci_95 = map2_chr(with_ring, photos, \(x, n) paste(round(100 * binom.test(x, n)$conf.int, 1), collapse = " to ")))
+
+# Test: does having a ring box depend on the batch? (Fisher's exact test, photos as the unit)
+fisher.test(table(ghana_photo_classes$phone, ghana_photo_classes$ring > 0), simulate.p.value = TRUE, B = 10000)
+
+# Table 2: share of each batch's boxes that are ring or class 0, with a 95% CI from resampling whole photos
+set.seed(2026)
+boot_share <- function(k, total, B = 2000) {
+  boots <- replicate(B, { i <- sample(length(k), replace = TRUE); sum(k[i]) / sum(total[i]) })
+  tibble(share_pct = round(100 * sum(k) / sum(total), 1),
+         ci_low    = round(100 * quantile(boots, 0.025, names = FALSE), 1),
+         ci_high   = round(100 * quantile(boots, 0.975, names = FALSE), 1))
+}
+ghana_photo_classes |>
+  pivot_longer(c(ring, class0), names_to = "class", values_to = "k") |>
+  group_by(class, phone) |>
+  reframe(boot_share(k, n_boxes))
+```
+
+So the batches were labelled differently. 61.7% of Samsung photos contain at least one ring box, against 2.0% of iPhone photos and none of the LG or no-EXIF photos (Fisher's exact test, p < 0.001).
+
+## Visual check of the Ghana classes
+
+```{r class-gallery}
+# cut out the box (a bit wider) and shrink it to a 150 px tile
+crop_box <- function(img, xc, yc, w, h) {
+  W <- image_info(img)$width
+  H <- image_info(img)$height
+  bw <- 1.6 * w * W
+  bh <- 1.6 * h * H
+  x0 <- max(0, xc * W - bw / 2)
+  y0 <- max(0, yc * H - bh / 2)
+  image_crop(img, geometry_area(bw, bh, x0, y0)) |>
+    image_resize("150x150") |>
+    image_extent("150x150", color = "white")
+}
+
+# 12 random boxes of one class from one phone, as a grid of tiles
+gallery <- function(this_site, this_phone, this_class, n = 12) {
+  set.seed(2026)
+  picks <- boxes |>
+    left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+    filter(site == this_site, phone == this_phone, class_id == this_class) |>
+    slice_sample(n = n)
+  folder <- if (this_site == "Ghana") file.path(ghana_dir, "images") else file.path(uganda_dir, "images")
+  tiles <- pmap(picks, function(image, xc, yc, w, h, ...) {
+    img  <- image_read(file.path(folder, paste0(image, ".jpg"))) |> image_orient()  # apply the rotation flag
+    tile <- crop_box(img, xc, yc, w, h)
+    image_destroy(img)
+    tile
+  })
+  image_join(tiles) |>
+    image_montage(tile = "6x", geometry = "150x150+3+3") |>
+    image_border("white", "0x35") |>
+    image_annotate(paste(this_site, "|", this_phone, "| class", this_class), size = 24, gravity = "north") |>
+    image_convert(format = "png")
+}
+
+gallery("Ghana", "LG Electronics LG-H815", 0)
+gallery("Ghana", "no phone info", 0)
+gallery("Ghana", "samsung SM-A022F", 0)
+gallery("Ghana", "samsung SM-A022F", 5)
+```
+
+These crops are too small and blurry for us to judge the parasite stage, so this check needs a trained microscope reader.
+
+## Which way round were the Ghana boxes drawn?
+
+Phones often save photos sideways with a "rotate" flag. White blood cells show which way the boxes were drawn.
+
+```{r rotation-check}
+# the same 12 white blood cells, with and without the phone's rotation flag
+wbc_check <- function(rotate) {
+  set.seed(2026)
+  picks <- boxes |>
+    left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+    filter(site == "Ghana", phone == "samsung SM-A022F", class_id == 3) |>
+    slice_sample(n = 12)
+  tiles <- pmap(picks, function(image, xc, yc, w, h, ...) {
+    img <- image_read(file.path(ghana_dir, "images", paste0(image, ".jpg")))
+    if (rotate) img <- image_orient(img)
+    tile <- crop_box(img, xc, yc, w, h)
+    image_destroy(img)
+    tile
+  })
+  image_join(tiles) |>
+    image_montage(tile = "6x", geometry = "150x150+3+3") |>
+    image_border("white", "0x35") |>
+    image_annotate(if (rotate) "Rotation flag applied" else "Rotation flag ignored", size = 24, gravity = "north") |>
+    image_convert(format = "png")
+}
+wbc_check(rotate = TRUE)
+wbc_check(rotate = FALSE)
+```
+
+With the rotation flag, each tile shows a white blood cell in the middle; without it, the tiles miss.
+
+Thus: Ghana boxes were drawn on the rotated photos, so training code must rotate the photos first.
+
+# Label quality: problems inside the label files
+
+I checked the label files themselves and found two problems in the Uganda files.
+
+## Every Uganda photo has duplicated boxes
+
+```{r duplicates}
+# how many copies of each box are in the label files?
+boxes |>
+  count(site, image, class_id, xc, yc, w, h, name = "copies") |>
+  count(site, copies, name = "boxes")
+
+# photos with at least one repeated box
+boxes |>
+  count(site, image, class_id, xc, yc, w, h, name = "copies") |>
+  group_by(site, image) |>
+  summarise(has_repeat = any(copies > 1), .groups = "drop") |>
+  count(site, has_repeat, name = "photos")
+
+# the Uganda CSV has the same repeats
+tibble(csv_rows = nrow(uganda_csv), different_rows = nrow(distinct(uganda_csv)))
+```
+
+Uganda has 12,288 label rows but only 6,492 different boxes: 5,796 boxes are written twice. Every Uganda photo has duplicates, and the CSV has the same ones. Ghana has none.
+
+Thus: Uganda's earlier box counts are almost double the real number.
+
+## The Uganda YOLO files were converted with the wrong formula
+
+```{r yolo-conversion}
+# the CSV gives each Uganda box in pixels: left edge (xmin), top edge (ymin), width, height
+uganda_check <- uganda_csv |>
+  distinct() |>
+  mutate(image = tools::file_path_sans_ext(Image_name)) |>
+  left_join(photo_info |> filter(site == "Uganda") |> select(image, W = width, H = height), by = "image")
+
+# correct YOLO:      centre = (xmin + width/2) / W,  width = width / W
+# rule in the files: "centre" = xmin / W,            "width" = (xmin + width) / (2 W)
+wrong_rule <- uganda_check |>
+  transmute(image, xc = xmin / W, yc = ymin / H, w = (xmin + width) / (2 * W), h = (ymin + height) / (2 * H)) |>
+  mutate(across(xc:h, \(x) round(x, 6)))
+
+yolo_unique <- boxes |>
+  filter(site == "Uganda") |>
+  distinct(image, class_id, xc, yc, w, h) |>
+  mutate(across(xc:h, \(x) round(x, 6)))
+
+tibble(uganda_yolo_boxes  = nrow(yolo_unique),
+       follow_wrong_rule  = nrow(semi_join(yolo_unique, wrong_rule, by = c("image", "xc", "yc", "w", "h"))),
+       # boxes (counted once each) whose edge goes past the edge of the photo
+       stick_out_of_photo = sum(with(yolo_unique, xc - w/2 < -0.001 | xc + w/2 > 1.001 | yc - h/2 < -0.001 | yc + h/2 > 1.001)))
+```
+
+```{r yolo-conversion-crops}
+# the same six white blood cells, cut out with the CSV numbers (top) and with the YOLO numbers (bottom)
+crop_at <- function(image, cx, cy, bw, bh) {
+  img <- image_read(file.path(uganda_dir, "images", paste0(image, ".jpg")))
+  tile <- image_crop(img, geometry_area(1.6 * bw, 1.6 * bh, max(0, cx - 0.8 * bw), max(0, cy - 0.8 * bh))) |>
+    image_resize("150x150") |>
+    image_extent("150x150", color = "white")
+  image_destroy(img)
+  tile
+}
+set.seed(7)
+six <- uganda_check |> filter(Class == "WBC") |> slice_sample(n = 6)
+from_csv  <- pmap(six, \(image, xmin, ymin, width, height, ...) crop_at(image, xmin + width / 2, ymin + height / 2, width, height))
+from_yolo <- pmap(six, \(image, xmin, ymin, width, height, ...) crop_at(image, xmin, ymin, (xmin + width) / 2, (ymin + height) / 2))
+image_join(c(from_csv, from_yolo)) |>
+  image_montage(tile = "6x", geometry = "150x150+3+3") |>
+  image_border("white", "0x35") |>
+  image_annotate("Top: CSV boxes.  Bottom: the same boxes from the YOLO files.", size = 22, gravity = "north") |>
+  image_convert(format = "png")
+```
+
+We compared the Uganda YOLO files with the Uganda CSV. All 6,492 YOLO boxes use a wrong formula: the corner of the box is used as its centre, and the width and height are wrong. 1,419 of these boxes (in 733 of the 1,003 photos) are so wrong that they go past the edge of the photo, which a real cell can't do. In the crops, the CSV boxes (top) sit on the cells and the YOLO boxes (bottom) miss.
+
+Thus: the Uganda YOLO files can't be used. We rebuild Uganda's boxes from the CSV.
+
+
+
+## A clean box table
+
+```{r clean-table}
+# Uganda: one copy of each CSV box, converted to YOLO numbers with the correct formula
+uganda_clean <- uganda_check |>
+  left_join(uganda_map |> select(class_id, Class = class_name), by = "Class") |>
+  transmute(site = "Uganda", image, class_id,
+            xc = (xmin + width / 2) / W, yc = (ymin + height / 2) / H, w = width / W, h = height / H)
+
+# Ghana's boxes stay as they are
+boxes_clean <- bind_rows(boxes |> filter(site == "Ghana"), uganda_clean)
+write_csv(boxes_clean, "C:/Users/User/Downloads/lacuna folder/boxes_clean.csv")   # for the training stage
+
+per_image_clean <- boxes_clean |> count(site, image, name = "n_boxes")
+
+boxes_clean |> count(site, name = "boxes")
+per_image_clean |>
+  group_by(site) |>
+  summarise(photos = n(), q25 = quantile(n_boxes, 0.25), median = median(n_boxes),
+            mean = round(mean(n_boxes), 1), q75 = quantile(n_boxes, 0.75), most = max(n_boxes))
+boxes_clean |>
+  filter(site == "Uganda") |>
+  left_join(class_names, by = c("site", "class_id")) |>
+  count(class_name, name = "boxes") |>
+  mutate(share_percent = round(100 * boxes / sum(boxes), 1))
+```
+
+Clean table = Ghana's boxes + Uganda's boxes from the CSV, without duplicates: 43,459 Ghana and 6,492 Uganda boxes. A Uganda photo now has a median of 6 boxes (before: 11).
+
+## Other label problems
+
+```{r overlaps}
+# pairs of boxes in the same photo that overlap by more than half (IoU > 0.5): usually the same object boxed twice
+overlap_pairs <- function(d) {
+  if (nrow(d) < 2) return(tibble())
+  x1 <- d$xc - d$w / 2; x2 <- d$xc + d$w / 2; y1 <- d$yc - d$h / 2; y2 <- d$yc + d$h / 2
+  inter <- pmax(0, outer(x2, x2, pmin) - outer(x1, x1, pmax)) * pmax(0, outer(y2, y2, pmin) - outer(y1, y1, pmax))
+  area  <- d$w * d$h
+  iou   <- inter / (outer(area, area, "+") - inter)
+  idx   <- which(upper.tri(iou) & iou > 0.5, arr.ind = TRUE)
+  if (nrow(idx) == 0) return(tibble())
+  tibble(iou = iou[idx], class_a = d$class_name[idx[, 1]], class_b = d$class_name[idx[, 2]])
+}
+
+pairs <- boxes_clean |>
+  left_join(class_names, by = c("site", "class_id")) |>
+  group_by(site, image) |>
+  group_modify(\(d, k) overlap_pairs(d)) |>
+  ungroup()
+
+pairs |>
+  group_by(site) |>
+  summarise(photos = n_distinct(image), pairs = n(),
+            same_class = sum(class_a == class_b), two_classes = sum(class_a != class_b))
+
+# which classes are given to the same object?
+pairs |>
+  filter(class_a != class_b) |>
+  mutate(classes = map2_chr(class_a, class_b, \(a, b) paste(sort(c(a, b)), collapse = " + "))) |>
+  count(site, classes, sort = TRUE, name = "pairs")
+
+# boxes with no size, and boxes that stick out of the photo
+boxes_clean |>
+  group_by(site) |>
+  summarise(boxes = n(),
+            zero_size = sum(w <= 0 | h <= 0),
+            outside_photo = sum(xc - w/2 < -0.001 | xc + w/2 > 1.001 | yc - h/2 < -0.001 | yc + h/2 > 1.001))
+```
+
+Ghana: 187 objects have two boxes with two different classes (mostly gametocyte + trophozoite), and 10 boxes have zero size. Uganda: 14 objects with two classes.
+
+Thus: small numbers, easy to fix (drop zero-size boxes, send double-labelled objects to an expert).
+
+# Box sizes and zoom
+
+White blood cells (WBC) are about the same size in everyone, so we use them as a ruler: 1 = the size of a WBC.
+
+```{r box-sizes, fig.width = 9, fig.height = 5}
+# box size in pixels: the side of a square with the same area as the box
+# (area doesn't change when a photo is turned 90 degrees, so the rotation flag can't spoil it)
+box_sizes <- boxes_clean |>
+  left_join(photo_info |> select(site, image, phone, width, height), by = c("site", "image")) |>
+  left_join(class_names, by = c("site", "class_id")) |>
+  filter(class_name != "Other stage") |>
+  mutate(side_px = sqrt(w * width * h * height))
+
+# the ruler: the typical white blood cell size on each phone, and how much of the photo it covers
+wbc_ruler <- box_sizes |>
+  filter(class_name == "White blood cell") |>
+  group_by(site, phone) |>
+  summarise(wbc_boxes = n(), wbc_side_px = round(median(side_px)), .groups = "drop")
+
+photo_info |>
+  group_by(site, phone) |>
+  summarise(photos = n(), photo_side_px = round(median(sqrt(width * height))), .groups = "drop") |>
+  inner_join(wbc_ruler, by = c("site", "phone")) |>
+  mutate(wbc_share_of_photo_pct = round(100 * wbc_side_px / photo_side_px, 1))
+
+# every box in white blood cell units (NA for the 4 Xiaomi M2004J19C photos, which have no WBC boxes)
+box_sizes <- box_sizes |>
+  left_join(wbc_ruler |> select(site, phone, wbc_side_px), by = c("site", "phone")) |>
+  mutate(side_wbc = side_px / wbc_side_px)
+
+box_sizes |>
+  group_by(site, class_name) |>
+  summarise(boxes = n(), median_px = round(median(side_px)),
+            median_wbc_units = round(median(side_wbc, na.rm = TRUE), 2),
+            q25 = round(quantile(side_wbc, 0.25, na.rm = TRUE), 2),
+            q75 = round(quantile(side_wbc, 0.75, na.rm = TRUE), 2), .groups = "drop")
+
+box_sizes |>
+  filter(!is.na(side_wbc), side_wbc > 0) |>
+  mutate(class_name = fct_reorder(class_name, side_wbc, median)) |>
+  ggplot(aes(x = side_wbc, y = class_name, fill = site)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_boxplot(outlier.alpha = 0.15, outlier.size = 0.6, width = 0.6) +
+  scale_x_log10(breaks = c(0.1, 0.2, 0.5, 1, 2, 5)) +
+  scale_fill_manual(values = c(Ghana = "#257de0", Uganda = "#f47230")) +
+  facet_grid(site ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "How big the boxes are, measured against white blood cells",
+       subtitle = "1 = as big as a typical white blood cell on the same phone (dashed line). Log scale.",
+       x = "Box size in white blood cell units", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none", panel.grid.minor = element_blank(), strip.text.y = element_text(angle = 0))
+```
+
+Hypothesis 4 (box convention)
+
+- Null: relative to a white blood cell, parasite boxes are the same size at both sites.
+- Alternative: one site draws bigger parasite boxes.
+
+```{r box-size-model}
+# parasite boxes only; the photo is a random effect because boxes in the same photo are alike
+parasite_boxes <- box_sizes |>
+  filter(class_name %in% c("Ring stage", "Trophozoite", "Gametocyte", "Parasitized cell"),
+         !is.na(side_wbc), side_wbc > 0)
+m_size <- lme4::lmer(log(side_wbc) ~ site + (1 | image), data = parasite_boxes)
+
+# how many times wider Uganda's parasite boxes are, with a 95% CI
+tibble(times_wider = exp(lme4::fixef(m_size)["siteUganda"])) |>
+  bind_cols(as_tibble(exp(confint(m_size, parm = "siteUganda", method = "Wald")), .name_repair = ~ c("conf.low", "conf.high")))
+```
+
+Table 1: a WBC is 3.7 to 5.5% of the photo's size in Ghana and 6.2 to 7% in Uganda, so Uganda is a bit more zoomed in. In pixels the WBC goes from 44 to 244 because the phones save photos at different sizes, which is why we use WBC units and not pixels.
+
+Table 2: each box in WBC units (q25 to q75 = the middle half of the boxes). The WBC rows are 1 because they are the ruler.
+
+Uganda's infected-cell boxes = 0.87 WBC (the whole cell). Ghana's parasite boxes = about 0.3 WBC (the parasite only). The model gives Uganda's boxes 2.47 times wider (95% CI 2.41 to 2.52), so we reject the null.
+
+Ghana's "gametocyte" boxes are the smallest of all (0.27), but real gametocytes are big. So they are probably not gametocytes (an expert should check).
+
+
+
+Thus: the two sites draw boxes differently, so the boxes must be harmonized before any Ghana to Uganda test.
+
+# Image appearance (acquisition)
+
+We measured how each photo looks: black border, colour, brightness, contrast and sharpness (photos resized so a WBC is the same size everywhere).
+
+```{r appearance}
+appearance_file <- "C:/Users/User/Downloads/lacuna folder/appearance.csv"
+
+# measure one photo: share of black border, mean colour, brightness, contrast and sharpness of the blood area
+measure_photo <- function(path, width, height, wbc_px) {
+  scale <- if (is.na(wbc_px)) 400 / max(width, height) else 40 / wbc_px
+  w2 <- round(width * scale); h2 <- round(height * scale)
+  # decode the JPEG at reduced size (uses far less memory), then resize so a white blood cell is ~40 px
+  img <- image_read(path, defines = c("jpeg:size" = paste0(w2, "x", h2)))
+  img <- image_resize(img, paste0(w2, "x", h2, "!"))
+  a <- as.integer(image_data(img, "rgb")) / 255
+  image_destroy(img)
+  r <- a[, , 1]; g <- a[, , 2]; b <- a[, , 3]
+  grey   <- 0.299 * r + 0.587 * g + 0.114 * b
+  inside <- grey > 0.15                     # dark pixels = the black area outside the microscope's circle
+  n <- nrow(grey); m <- ncol(grey)
+  lap <- 4 * grey[2:(n - 1), 2:(m - 1)] - grey[1:(n - 2), 2:(m - 1)] - grey[3:n, 2:(m - 1)] -
+         grey[2:(n - 1), 1:(m - 2)] - grey[2:(n - 1), 3:m]          # edge strength (Laplacian)
+  tibble(dark_share = mean(!inside),
+         red = mean(r[inside]), green = mean(g[inside]), blue = mean(b[inside]),
+         brightness = mean(grey[inside]), contrast = sd(grey[inside]),
+         sharpness = var(lap[inside[2:(n - 1), 2:(m - 1)]]))
+}
+
+# opening all 2,014 photos takes about 25 minutes, so the result is saved once and reused
+if (file.exists(appearance_file)) {
+  appearance <- read_csv(appearance_file, col_types = cols(site = "c", image = "c", .default = "d"))
+} else {
+  appearance <- bind_rows(tibble(site = "Ghana",  path = list.files(file.path(ghana_dir, "images"), full.names = TRUE)),
+                          tibble(site = "Uganda", path = list.files(file.path(uganda_dir, "images"), full.names = TRUE))) |>
+    mutate(image = tools::file_path_sans_ext(basename(path))) |>
+    left_join(photo_info |> select(site, image, phone, width, height), by = c("site", "image")) |>
+    left_join(wbc_ruler |> select(site, phone, wbc_side_px), by = c("site", "phone")) |>
+    mutate(m = pmap(list(path, width, height, wbc_side_px), measure_photo)) |>
+    unnest(m) |>
+    select(site, image, dark_share:sharpness)
+  write_csv(appearance, appearance_file)
+}
+appearance <- appearance |>
+  left_join(photo_info |> select(site, image, phone), by = c("site", "image")) |>
+  mutate(sharpness = 1000 * sharpness)      # shown x 1000 so the numbers are readable
+
+# typical values for each phone
+appearance |>
+  group_by(site, phone) |>
+  summarise(photos = n(), across(dark_share:sharpness, \(x) round(median(x), 3)), .groups = "drop")
+```
+
+```{r appearance-difference}
+# how different are Ghana and Uganda on each measure? (standardised difference, Cohen's d:
+# about 0.2 = small, 0.5 = medium, 0.8 or more = large)
+appearance |>
+  pivot_longer(dark_share:sharpness, names_to = "measure") |>
+  group_by(measure) |>
+  summarise(ghana  = round(median(value[site == "Ghana"]), 3),
+            uganda = round(median(value[site == "Uganda"]), 3),
+            cohens_d = round((mean(value[site == "Ghana"]) - mean(value[site == "Uganda"])) /
+                             sqrt((var(value[site == "Ghana"]) + var(value[site == "Uganda"])) / 2), 2)) |>
+  arrange(desc(abs(cohens_d)))
+```
+
+Biggest difference: the black border. Ghana photos are 59% black border, Uganda 17%. Ghana photos also have more contrast and are sharper.
+
+Colour and brightness depend on the phone, not the country (Samsung photos are bright in both countries). The 119 no-EXIF photos have a border and contrast like the iPhone photos.
+
+Thus: cropping the border and colour normalisation are needed (acquisition normalisation).
+
+
+# Likely slides (for slide-aware splits)
+
+There are no slide IDs. Photos taken a few seconds apart are probably from the same slide, so we grouped photos by capture time (a new group after a 10-minute gap).
+
+```{r slide-groups, fig.width = 9, fig.height = 5}
+# order each phone's photos by capture time and measure the gap to the previous photo
+timed <- photo_info |>
+  mutate(taken = ymd_hms(taken, quiet = TRUE)) |>
+  filter(!is.na(taken)) |>
+  arrange(site, phone, taken) |>
+  group_by(site, phone) |>
+  mutate(gap_min = as.numeric(difftime(taken, lag(taken), units = "mins"))) |>
+  ungroup()
+
+# photos with no capture time can't be grouped
+photo_info |> mutate(has_time = !is.na(ymd_hms(taken, quiet = TRUE))) |> count(site, has_time, name = "photos")
+
+# typical gap between photos
+timed |>
+  group_by(site) |>
+  summarise(median_gap_seconds = round(60 * median(gap_min, na.rm = TRUE)),
+            gaps_of_zero_seconds = sum(gap_min == 0, na.rm = TRUE))
+
+# a new group starts when the gap is longer than the cut-off; try several cut-offs
+map(c(1, 2, 5, 10, 30), \(cut) {
+  timed |>
+    group_by(site, phone) |>
+    mutate(group = cumsum(is.na(gap_min) | gap_min > cut)) |>
+    count(site, phone, group, name = "photos") |>
+    group_by(site) |>
+    summarise(cutoff_min = cut, groups = n(), median_photos = median(photos), most_photos = max(photos))
+}) |> list_rbind()
+
+timed |>
+  filter(!is.na(gap_min), gap_min > 0) |>
+  ggplot(aes(x = gap_min, fill = site)) +
+  geom_histogram(bins = 60, colour = "white", linewidth = 0.2) +
+  geom_vline(xintercept = 10, linetype = "dashed", colour = "grey40") +
+  scale_x_log10(breaks = c(0.01, 0.1, 1, 10, 100, 1000, 10000),
+                labels = c("0.6 s", "6 s", "1 min", "10 min", "100 min", "17 h", "7 days")) +
+  scale_fill_manual(values = c(Ghana = "#257de0", Uganda = "#f47230"), guide = "none") +
+  facet_grid(site ~ ., scales = "free_y") +
+  labs(title = "Time between one photo and the next (same phone)",
+       subtitle = "Short gaps = photos of the same slide; long gaps = a new slide or a new day. Dashed line = 10 minutes.",
+       x = "Gap to the previous photo (log scale)", y = "Photos") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), strip.text.y = element_text(angle = 0))
+```
+
+```{r photo-groups}
+# keep the 10-minute groups for the training stage; photos with no time form one group per phone
+photo_groups <- timed |>
+  group_by(site, phone) |>
+  mutate(group = paste(site, phone, cumsum(is.na(gap_min) | gap_min > 10))) |>
+  ungroup() |>
+  select(site, image, phone, group) |>
+  bind_rows(photo_info |>
+              filter(is.na(ymd_hms(taken, quiet = TRUE))) |>
+              transmute(site, image, phone, group = paste(site, phone, "no time")))
+write_csv(photo_groups, "C:/Users/User/Downloads/lacuna folder/photo_groups.csv")
+
+photo_groups |> group_by(site) |> summarise(photos = n(), groups = n_distinct(group))
+```
+
+Ghana: 32 groups (sessions), Uganda: 40. Some sessions have more than 100 photos, so one session can hold several slides.
+
+Thus: train and test must be split by session (`photo_groups.csv`), not by photo.
+
+# Harmonization protocol and sensitivity analysis
+
+The audit points to seven things that must be fixed or decided before Ghana and Uganda can be compared fairly. For each one there is a main choice and the alternatives to test in the sensitivity analysis.
+
+| # | Problem found in the audit | Main choice | Alternatives to test |
+|---|---|---|---|
+| 1 | Uganda YOLO boxes converted with the wrong formula; about half of the Uganda rows are duplicates | Use the clean table: Uganda boxes rebuilt from the CSV, one copy of each | none; the shipped Uganda YOLO files are not usable |
+| 2 | Ghana has 10 zero-size boxes and 187 objects boxed twice with two different classes | Drop zero-size boxes; keep double-labelled objects but flag them | Drop double-labelled objects altogether |
+| 3 | Different class lists, and the same class number means different things | Map by name to three shared classes: **parasite** (ring, trophozoite, gametocyte, parasitized cell, other stage), **white blood cell**, **artefact** | (a) parasite and white blood cell only, artefacts dropped; (b) infected or not, per photo |
+| 4 | Ghana's class meanings change between phone batches, and class 0 "gametocyte" boxes are too small to be gametocytes | Merge all Ghana parasite stages into "parasite", so the doubtful stage names don't matter | (a) Ghana Samsung batch only, the only batch with ring labels; (b) leave out the LG and no-EXIF batches |
+| 5 | Uganda boxes the whole infected cell (0.87 white-blood-cell units), Ghana the parasite only (about 0.3) | Score a prediction as correct when its centre falls inside a ground-truth box of the same class | (a) IoU 0.5 as usual, to show the penalty; (b) IoU 0.1; (c) Ghana boxes enlarged to 0.87 units around their centre |
+| 6 | Different zoom (white blood cell 44 to 244 pixels), black border (59% of a Ghana photo against 17%), and colour and brightness that vary by phone | Resize every photo so a white blood cell is the same number of pixels | (a) no resizing; (b) resizing plus colour normalisation; (c) also crop away the black border |
+| 7 | Photos aren't independent (about 70 capture sessions, up to 187 photos each) | Split train and test by session (`photo_groups.csv`); confidence intervals by resampling sessions | Leave-one-phone-out inside Ghana, to measure the batch effect |
