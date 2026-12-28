@@ -1,0 +1,8 @@
+,estimate,low,high
+AP_iou,0.762,0.696,0.782
+AP_centre,0.805,0.752,0.831
+precision,0.785,0.741,0.791
+recall,0.713,0.693,0.767
+recall_at_1FP,0.792,0.778,0.858
+count_MAE,0.928,0.562,1.025
+count_bias,-0.31,-0.425,0.013
