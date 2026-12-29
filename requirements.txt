@@ -1,0 +1,8 @@
+numpy>=2.0
+pandas
+matplotlib
+pillow
+pyyaml
+jupyter
+# only needed for training and prediction, on a GPU:
+# ultralytics==8.4.254   (the Uganda YOLO11s models used 8.4.253)
